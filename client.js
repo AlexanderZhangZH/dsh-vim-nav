@@ -1,3 +1,10 @@
+/**
+ * Vim-style keyboard navigation for the DeepSeek Harness Web UI.
+ *
+ * Personal build of dsh-vim-nav 1.5.1 (MIT, Copyright (c) 2026 Endermy):
+ * Vimium-parity keymap plus an in-transcript find. See NOTICE.md for the
+ * attribution and CHANGELOG.md for everything that differs from upstream.
+ */
 window.__ModuleLoader__.load({
   id: '@local/dsh-vim-nav',
   factory(require) {
@@ -5,8 +12,6 @@ window.__ModuleLoader__.load({
 
     /** Locale namespace owned by this plugin. */
     const NS = 'vim-nav';
-    /** How long a typed `j` stays eligible as the first half of the `jk` escape. */
-    const JK_TIMEOUT_MS = 280;
     /** Throttle for the layout sampler that follows panel/sidebar geometry changes. */
     const SAMPLE_INTERVAL_MS = 120;
     /** Short tail after releasing Super so a late letter from the combo stays ignored. */
@@ -19,15 +24,10 @@ window.__ModuleLoader__.load({
     const SCROLL_SPEED_MAX = 1400;
     /** Longest frame delta applied so a main-thread stall cannot teleport the view. */
     const SCROLL_FRAME_CAP_MS = 20;
-    /** How long a first `d` waits for the second one in Normal mode. */
-    const DD_TIMEOUT_MS = 700;
     /** How long a first `g` waits for the second one in Normal mode. */
     const GG_TIMEOUT_MS = 600;
     /** How long a first `k` at the top waits for the second one to load older history. */
     const KK_TIMEOUT_MS = 500;
-    /** How long a first `c` waits for `x` to archive the session under the workspace cursor. */
-    const CX_TIMEOUT_MS = 700;
-
     /** Labels used for Vimium-style `f` link hints, home row first. */
     const HINT_ALPHABET = 'asdfghjklqwertyuiopzxcvbnm';
 
@@ -513,7 +513,8 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * One scrollport rider for both j/k hold-to-scroll and Ctrl+J/K message jumps.
+     * One scrollport rider for j/k hold-to-scroll, d/u half pages, `/` find
+     * reveals and [ / ] message jumps.
      *
      * Continuous mode moves at a constant px/s while the key is held. Glide mode
      * moves linearly to a message offset over a short fixed duration, so a jump
@@ -728,68 +729,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Count consecutive `j`s immediately before a collapsed caret, walking one level for element anchors. */
-    function countJBeforeCaret(element) {
-      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-        const end = element.selectionEnd ?? element.value.length;
-        const start = element.selectionStart ?? end;
-        if (start !== end) return 0;
-        let count = 0;
-        for (let index = start - 1; index >= 0 && element.value[index] === 'j'; index -= 1) count += 1;
-        return count;
-      }
-      const selection = window.getSelection();
-      if (selection === null || selection.rangeCount === 0 || !selection.isCollapsed) return 0;
-      const node = selection.anchorNode;
-      if (node === null) return 0;
-      let text = '';
-      if (node.nodeType === Node.TEXT_NODE) {
-        text = node.data.slice(0, selection.anchorOffset);
-      } else if (node.nodeType === Node.ELEMENT_NODE && selection.anchorOffset > 0) {
-        text = node.childNodes[selection.anchorOffset - 1]?.textContent ?? '';
-      }
-      let count = 0;
-      for (let index = text.length - 1; index >= 0 && text[index] === 'j'; index -= 1) count += 1;
-      return count;
-    }
-
-    /**
-     * Delete the `j` run left by a `jk` escape.
-     *
-     * Synthetic Backspace keydowns go through Lexical's own delete command, so
-     * they also work across paragraphs and hard line breaks, where a DOM
-     * selection + execCommand('delete') silently did nothing. The events are
-     * queued by the editor, so blur only after dispatching the whole run.
-     */
-    function removeTrailingJs(element, max) {
-      if (max <= 0) return false;
-      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-        let removed = 0;
-        for (let index = 0; index < max; index += 1) {
-          const end = element.selectionEnd ?? element.value.length;
-          const start = element.selectionStart ?? end;
-          if (start !== end || start === 0 || element.value[start - 1] !== 'j') break;
-          element.setRangeText('', start - 1, start, 'end');
-          element.dispatchEvent(new Event('input', { bubbles: true }));
-          removed += 1;
-        }
-        return removed > 0;
-      }
-      const count = Math.min(max, countJBeforeCaret(element));
-      if (count === 0) return false;
-      for (let index = 0; index < count; index += 1) {
-        element.dispatchEvent(new KeyboardEvent('keydown', {
-          key: 'Backspace',
-          code: 'Backspace',
-          keyCode: 8,
-          which: 8,
-          bubbles: true,
-          cancelable: true,
-        }));
-      }
-      return true;
-    }
-
     /**
      * Clear the composer draft through the input facade.
      *
@@ -810,16 +749,6 @@ window.__ModuleLoader__.load({
     }
 
     // #endregion
-
-    /** Session search is normally a sidebar button; used when Ctrl+F is not host-bound. */
-    function sessionSearchButton() {
-      const direct = document.querySelector('button[aria-label="搜索会话"], button[aria-label="Search sessions"]');
-      if (direct instanceof HTMLElement) return direct;
-      for (const button of document.querySelectorAll('[data-slot="sidebar"] button')) {
-        if (/搜索|search/iu.test(button.getAttribute('aria-label') ?? '')) return button;
-      }
-      return null;
-    }
 
     /**
      * Tell the chat's reading policy that a reader gesture is taking over.
@@ -895,11 +824,8 @@ window.__ModuleLoader__.load({
 
     function createController(store, layout, draftHolder, driver, workspaceApi = {}) {
       let scrollKey = null;
-      let lastJAt = 0;
-      let jRun = 0;
       let pendingGAt = 0;
       let pendingKAt = 0;
-      let pendingArchiveAt = 0;
       let pagingReleaseNeeded = false;
       let newSessionTimer = 0;
       /** Active Vimium-style link hint session, or null. */
@@ -908,7 +834,6 @@ window.__ModuleLoader__.load({
       let metaHeld = false;
       let metaReleasedAt = 0;
       let metaSafetyTimer = 0;
-      let pendingDeleteAt = 0;
 
       function clearMetaSafety() {
         if (metaSafetyTimer !== 0) window.clearTimeout(metaSafetyTimer);
@@ -919,16 +844,12 @@ window.__ModuleLoader__.load({
        * global shortcut handler consumes before the controller sees it. */
       function noteKey(event) {
         if (event.ctrlKey || event.altKey || event.metaKey) {
-          pendingDeleteAt = 0;
           pendingGAt = 0;
           pendingKAt = 0;
-          pendingArchiveAt = 0;
           return;
         }
-        if (event.key !== 'd') pendingDeleteAt = 0;
         if (event.key !== 'g') pendingGAt = 0;
         if (event.key !== 'k') pendingKAt = 0;
-        if (event.key !== 'c' && event.key !== 'x') pendingArchiveAt = 0;
       }
 
       function noteKeyState(event) {
@@ -959,8 +880,6 @@ window.__ModuleLoader__.load({
       function resetModifiers() {
         metaHeld = false;
         metaReleasedAt = 0;
-        pendingDeleteAt = 0;
-        pendingArchiveAt = 0;
         pendingGAt = 0;
         pendingKAt = 0;
         clearMetaSafety();
@@ -1033,54 +952,16 @@ window.__ModuleLoader__.load({
       }
 
       function newSessionInCursorWorkspace() {
-        if (store.get().panel !== 'workspace') return false;
         if (typeof workspaceApi.startSession !== 'function') return false;
+        // `t` now works from the conversation too: the row under the Vim cursor
+        // picks the workspace, and a missing cursor falls back to the host's
+        // current/ recent workspace.
+        if (store.get().panel === 'workspace') ensureWorkspaceCursor(store);
         const beforeRow = selectedSessionRow();
         const beforeKey = beforeRow?.dataset.rowKey ?? null;
         const beforeId = conversationSessionId();
         workspaceApi.startSession(newSessionWorkspaceId());
         selectNewSessionWhenReady(beforeKey, beforeId);
-        return true;
-      }
-
-      function archiveWorkspaceCursor() {
-        if (store.get().panel !== 'workspace') return false;
-        const row = findWorkspaceRow(store.get().cursor);
-        if (row === null) return false;
-        const key = row.dataset.rowKey ?? '';
-        if (!key.startsWith('session:')) return false;
-        let action = null;
-        for (const button of row.querySelectorAll('button[aria-label]')) {
-          const label = button.getAttribute('aria-label') ?? '';
-          if (/取消归档|unarchive/i.test(label)) return false;
-          if (/归档|archive/i.test(label)) {
-            action = button;
-            break;
-          }
-        }
-        if (action === null || action.disabled) return false;
-        const rows = workspaceRows();
-        const index = rows.findIndex((item) => item.dataset.rowKey === key);
-        const neighbor = rows[index + 1]?.dataset.rowKey ?? rows[index - 1]?.dataset.rowKey ?? null;
-        action.click();
-        for (const delay of [400, 1200, 3000]) {
-          window.setTimeout(() => {
-            if (store.get().cursor !== key) return;
-            if (findWorkspaceRow(key) !== null) return;
-            if (neighbor !== null && findWorkspaceRow(neighbor) !== null) store.set({ cursor: neighbor });
-            else ensureWorkspaceCursor(store);
-          }, delay);
-        }
-        return true;
-      }
-
-      function handleDelete() {
-        const now = performance.now();
-        if (pendingDeleteAt !== 0 && now - pendingDeleteAt <= DD_TIMEOUT_MS) {
-          pendingDeleteAt = 0;
-          return clearComposerDraft(store, draftHolder);
-        }
-        pendingDeleteAt = now;
         return true;
       }
 
@@ -1191,13 +1072,13 @@ window.__ModuleLoader__.load({
         return driver.glideTo(scroller, target, 220);
       }
 
-      /** Ctrl+J/K: jump to the next/previous user or assistant message in this conversation. */
+      /** [ / ]: jump to the previous/next user or assistant message in this conversation. */
       function jumpMessage(direction) {
         const scroller = conversationScroller();
         if (scroller === null) return false;
         const offsets = messageOffsets(scroller);
         if (offsets.length === 0) return false;
-        // Consecutive Ctrl+J/K presses arrive while the previous glide is still in
+        // Consecutive [ / ] presses arrive while the previous glide is still in
         // flight; continue from its pending target instead of the mid-glide
         // position, otherwise the second press would re-target the same message.
         const base = driver.activeTarget() ?? scroller.scrollTop;
@@ -1213,6 +1094,412 @@ window.__ModuleLoader__.load({
         return driver.glideTo(scroller, destination, 220);
       }
 
+      // #region Find in conversation, half page, session switching
+
+      const FIND_HIGHLIGHT = 'vim-nav-find';
+      const FIND_CURRENT_HIGHLIGHT = 'vim-nav-find-current';
+      let findQuery = '';
+      let findRanges = [];
+      let findIndex = -1;
+      let findBar = null;
+      let findChip = null;
+      let findChipTimer = 0;
+
+      function supportsHighlights() {
+        return typeof CSS !== 'undefined' &&
+          CSS.highlights !== undefined &&
+          typeof Highlight === 'function';
+      }
+
+      // All matches: faint yellow. The current one: vivid red at 50 % alpha
+      // (text keeps the surrounding colour, so it stays readable in both
+      // themes) plus an underline, so it reads differently even on a busy
+      // background.
+      const FIND_STYLE_TEXT =
+        '::highlight(vim-nav-find){background-color:rgba(242,201,76,0.22);color:inherit;}' +
+        '::highlight(vim-nav-find-current){background-color:rgba(255,42,42,0.5);color:inherit;text-decoration:underline;}';
+
+      function installFindStyle() {
+        const existing = document.querySelector('style[data-vim-nav-find-style]');
+        if (existing !== null) {
+          // A client hot reload re-runs apply() while the document still holds
+          // the stylesheet appended by the previous build. Keep it in sync,
+          // otherwise the old colours stay painted no matter what the new code
+          // registers.
+          if (existing.textContent !== FIND_STYLE_TEXT) existing.textContent = FIND_STYLE_TEXT;
+          return;
+        }
+        const style = document.createElement('style');
+        style.setAttribute('data-vim-nav-find-style', '');
+        style.textContent = FIND_STYLE_TEXT;
+        (document.head || document.documentElement).appendChild(style);
+      }
+
+      /** Text nodes that carry readable transcript content, in document order. */
+      function transcriptTextNodes() {
+        const scroller = conversationScroller();
+        if (scroller === null) return [];
+        const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (node.nodeValue === null || node.nodeValue === '') return NodeFilter.FILTER_REJECT;
+            const parent = node.parentElement;
+            if (parent === null) return NodeFilter.FILTER_REJECT;
+            const tag = parent.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return NodeFilter.FILTER_REJECT;
+            // Keep this walk broad: the visibility filters run per match in
+            // collectFindRanges, which can fall back to the unfiltered list. A
+            // tree-level rejection here would make a whole transcript
+            // unsearchable if one ancestor happened to be marked hidden.
+            // The composer lives inside the conversation scroller, so a draft
+            // would otherwise be searchable but impossible to scroll to. The
+            // rejection happens here, not in the visibility filter, so the
+            // unfiltered fallback can never bring it back either.
+            if (parent.closest(
+              '[data-vim-nav], [data-composer-input], [data-composer-seat], ' +
+              '[data-session-panel], [data-session-panel-moving]',
+            ) !== null) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+        const nodes = [];
+        while (walker.nextNode() !== null) nodes.push(walker.currentNode);
+        return nodes;
+      }
+
+      function collectFindRanges(query) {
+        if (query === '') return [];
+        const needle = query.toLowerCase();
+        const ranges = [];
+        const blockCache = new Map();
+        const scroller = conversationScroller();
+
+        // A text node can be in the tree and still not be readable: the match
+        // may sit in collapsed content (no box) or in a sticky/fixed overlay
+        // whose box never moves with the transcript. Either way navigating to
+        // it would point at nothing and jump the page somewhere unrelated.
+        function blocksNavigation(range) {
+          let boxed = false;
+          for (const rect of range.getClientRects()) {
+            // Screen-reader-only clones are typically 1×1; real glyphs are not.
+            if (rect.width >= 2 && rect.height >= 2) {
+              boxed = true;
+              break;
+            }
+          }
+          if (!boxed) return true;
+          let element = range.startContainer.parentElement;
+          let depth = 0;
+          while (element !== null && element !== scroller && depth < 16) {
+            const cached = blockCache.get(element);
+            if (cached !== undefined) {
+              if (cached) return true;
+              element = element.parentElement;
+              depth += 1;
+              continue;
+            }
+            const style = window.getComputedStyle(element);
+            const blocked = style.position === 'fixed' || style.position === 'sticky' ||
+              style.display === 'none' || style.visibility === 'hidden' ||
+              element.hasAttribute('hidden') ||
+              element.getAttribute('aria-hidden') === 'true';
+            blockCache.set(element, blocked);
+            if (blocked) return true;
+            element = element.parentElement;
+            depth += 1;
+          }
+          return false;
+        }
+
+        for (const node of transcriptTextNodes()) {
+          const text = node.nodeValue;
+          if (text === null) continue;
+          const haystack = text.toLowerCase();
+          let from = 0;
+          for (;;) {
+            const at = haystack.indexOf(needle, from);
+            if (at < 0) break;
+            const range = document.createRange();
+            range.setStart(node, at);
+            range.setEnd(node, at + needle.length);
+            if (!blocksNavigation(range)) ranges.push(range);
+            from = at + Math.max(1, needle.length);
+          }
+        }
+        return ranges;
+      }
+
+      function paintFind() {
+        if (!supportsHighlights()) return;
+        installFindStyle();
+        if (findRanges.length === 0) {
+          CSS.highlights.delete(FIND_HIGHLIGHT);
+          CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+          return;
+        }
+        // Keep the current match out of the "all matches" highlight entirely:
+        // the two styles never stack, so the active hit reads differently no
+        // matter how the engine orders the registries.
+        const current = findIndex >= 0 && findIndex < findRanges.length ? findRanges[findIndex] : null;
+        const others = current === null ? findRanges : findRanges.filter((range) => range !== current);
+        if (others.length > 0) CSS.highlights.set(FIND_HIGHLIGHT, new Highlight(...others));
+        else CSS.highlights.delete(FIND_HIGHLIGHT);
+        if (current !== null) CSS.highlights.set(FIND_CURRENT_HIGHLIGHT, new Highlight(current));
+        else CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+      }
+
+      function revealFindMatch() {
+        const scroller = conversationScroller();
+        const range = findRanges[findIndex];
+        if (scroller === null || range === undefined) return;
+        const rect = range.getBoundingClientRect();
+        // A match inside collapsed or virtualized-away content has no box; it
+        // must not drag the viewport to the top.
+        if (rect.width < 1 && rect.height < 1) return;
+        const frame = scroller.getBoundingClientRect();
+        const height = scroller.clientHeight;
+        const top = rect.top - frame.top;
+        // A match already inside the comfortable band stays put. Re-centering
+        // on every press moved the page even when the hit was already visible,
+        // which read as random jumping.
+        if (top >= height * 0.08 && top + rect.height <= height * 0.88) return;
+        notifyReaderIntent(scroller);
+        driver.glideTo(scroller, scroller.scrollTop + top - Math.round(height * 0.35), 160);
+      }
+
+      function updateFindCounter() {
+        if (findBar === null) return;
+        findBar.counter.textContent = findQuery === ''
+          ? ''
+          : `${findIndex >= 0 ? findIndex + 1 : 0}/${findRanges.length}`;
+      }
+
+      /**
+       * After the bar is committed, a short-lived counter still confirms each
+       * n / N step: without it a jump to an already visible match looks like
+       * nothing happened.
+       */
+      function showFindChip() {
+        if (findBar !== null) return;
+        if (findQuery === '' || findRanges.length === 0 || findIndex < 0) return;
+        if (findChip === null) {
+          findChip = document.createElement('div');
+          findChip.setAttribute('data-vim-nav-find-chip', '');
+          findChip.style.cssText = [
+            'position:fixed',
+            'left:50%',
+            'bottom:18px',
+            'transform:translateX(-50%)',
+            'padding:3px 10px',
+            'border-radius:999px',
+            'border:1px solid var(--dsw-alias-border-l2)',
+            'background:var(--dsw-alias-bg-overlay)',
+            'color:var(--dsw-alias-label-primary)',
+            'font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+            'z-index:2147483000',
+            'pointer-events:none',
+            'transition:opacity 160ms ease',
+            'opacity:0',
+          ].join(';');
+          (document.body || document.documentElement).appendChild(findChip);
+        }
+        findChip.textContent = `${findIndex + 1}/${findRanges.length}`;
+        findChip.style.opacity = '1';
+        if (findChipTimer !== 0) window.clearTimeout(findChipTimer);
+        findChipTimer = window.setTimeout(() => {
+          findChipTimer = 0;
+          if (findChip !== null) findChip.style.opacity = '0';
+        }, 1600);
+      }
+
+      /** Recollect the current query and land on `findIndex`, clamped. */
+      function refreshFind() {
+        findRanges = collectFindRanges(findQuery);
+        if (findRanges.length === 0) {
+          findIndex = -1;
+          paintFind();
+          updateFindCounter();
+          return false;
+        }
+        if (findIndex < 0 || findIndex >= findRanges.length) findIndex = 0;
+        paintFind();
+        revealFindMatch();
+        updateFindCounter();
+        return true;
+      }
+
+      /** n / N: repeat the last query, cycling matches. */
+      function findStep(direction) {
+        if (findQuery === '') return false;
+        // Reuse the committed ranges unless the transcript re-rendered under
+        // them: recollecting on every press renumbers matches as virtualized
+        // content mounts, which makes consecutive n presses look like no-ops.
+        let stale = findRanges.length === 0;
+        for (const range of findRanges) {
+          if (!range.startContainer.isConnected) {
+            stale = true;
+            break;
+          }
+        }
+        if (stale) findRanges = collectFindRanges(findQuery);
+        const total = findRanges.length;
+        if (total === 0) {
+          findIndex = -1;
+          paintFind();
+          updateFindCounter();
+          showFindChip();
+          return true;
+        }
+        const base = findIndex >= 0 && findIndex < total ? findIndex : (direction > 0 ? -1 : 0);
+        findIndex = ((base + direction) % total + total) % total;
+        // The transcript is virtualized: a hit collected a moment ago can lose
+        // its box before the key arrives. Skip those instead of "navigating" to
+        // a candidate that is not on screen.
+        for (let attempt = 0; attempt < total; attempt += 1) {
+          const range = findRanges[findIndex];
+          if (range === undefined) break;
+          const rect = range.getBoundingClientRect();
+          if (rect.width >= 2 || rect.height >= 2) break;
+          findIndex = ((findIndex + direction) % total + total) % total;
+        }
+        paintFind();
+        revealFindMatch();
+        updateFindCounter();
+        showFindChip();
+        return true;
+      }
+
+      function closeFind() {
+        if (findBar === null) return;
+        findBar.bar.remove();
+        findBar = null;
+        if (findChip !== null) findChip.style.opacity = '0';
+        if (supportsHighlights()) {
+          CSS.highlights.delete(FIND_HIGHLIGHT);
+          CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+        }
+      }
+
+      /** Enter in the bar: keep the query and its highlight, only drop the input. */
+      function commitFind() {
+        if (findBar === null) return;
+        findBar.bar.remove();
+        findBar = null;
+        showFindChip();
+      }
+
+      function openFind() {
+        if (conversationScroller() === null) return false;
+        installFindStyle();
+        if (findBar !== null) {
+          findBar.input.focus();
+          findBar.input.select();
+          return true;
+        }
+        const bar = document.createElement('div');
+        bar.setAttribute('data-vim-nav-find', '');
+        bar.style.cssText = [
+          'position:fixed',
+          'left:50%',
+          'bottom:14px',
+          'transform:translateX(-50%)',
+          'display:flex',
+          'align-items:center',
+          'gap:8px',
+          'max-width:60vw',
+          'padding:4px 10px',
+          'border-radius:8px',
+          'border:1px solid var(--dsw-alias-border-l2)',
+          'background:var(--dsw-alias-bg-overlay)',
+          'color:var(--dsw-alias-label-primary)',
+          'font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+          'z-index:2147483000',
+          'box-shadow:0 4px 16px rgba(0,0,0,0.25)',
+        ].join(';');
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = findQuery;
+        input.placeholder = '/';
+        input.setAttribute('aria-label', 'Find in conversation');
+        input.spellcheck = false;
+        input.style.cssText =
+          'width:28ch;border:0;outline:0;background:transparent;color:inherit;font:inherit;';
+        const counter = document.createElement('span');
+        counter.style.cssText = 'opacity:.7;min-width:3ch;text-align:right;';
+        bar.appendChild(input);
+        bar.appendChild(counter);
+        (document.body || document.documentElement).appendChild(bar);
+        findBar = { bar, input, counter };
+
+        input.addEventListener('input', () => {
+          findQuery = input.value;
+          findIndex = 0;
+          refreshFind();
+        });
+        input.addEventListener('keydown', (event) => {
+          event.stopPropagation();
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            closeFind();
+            return;
+          }
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            // Enter commits the query and leaves the input: from then on n/N
+            // step through matches in Normal mode, and typing n no longer edits
+            // the search text.
+            commitFind();
+          }
+        });
+        input.focus();
+        input.select();
+        if (findQuery !== '') {
+          findIndex = 0;
+          refreshFind();
+        } else {
+          updateFindCounter();
+        }
+        return true;
+      }
+
+      /** d / u: half a viewport, like Vimium's scrollPageDown / scrollPageUp. */
+      function halfPage(direction) {
+        const scroller = conversationScroller();
+        if (scroller === null) return false;
+        const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const target = Math.max(0, Math.min(max,
+          scroller.scrollTop + Math.round(scroller.clientHeight * 0.5) * direction));
+        if (Math.abs(target - scroller.scrollTop) < 0.5) return false;
+        notifyReaderIntent(scroller);
+        return driver.glideTo(scroller, target, 180);
+      }
+
+      /** J / K: open the next / previous session row (J down, K up, unlike Vimium). */
+      function switchSession(direction) {
+        const rows = workspaceRows()
+          .filter((row) => (row.dataset.rowKey ?? '').startsWith('session:'));
+        if (rows.length === 0) return false;
+        let index = rows.findIndex((row) => row.getAttribute('aria-selected') === 'true');
+        if (index < 0) index = rows.findIndex((row) => row.dataset.rowKey === store.get().cursor);
+        if (index < 0) index = direction > 0 ? -1 : 0;
+        const next = index + direction;
+        if (next < 0 || next >= rows.length) return false;
+        const row = rows[next];
+        store.set({ cursor: row.dataset.rowKey });
+        row.scrollIntoView({ block: 'nearest' });
+        row.click();
+        // Stay in the conversation, like a browser tab switch: the synthetic
+        // click may park focus on the sidebar row, which would otherwise turn
+        // the next j/k into sidebar navigation.
+        store.set({ panel: 'conversation' });
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && row.contains(active)) active.blur();
+        return true;
+      }
+
+      // #endregion
+
       function handleInsertKey(event) {
         const input = composerInput();
         if (input === null) {
@@ -1224,31 +1511,13 @@ window.__ModuleLoader__.load({
         if (event.key === 'Escape') {
           if (!hasOpenPopup()) {
             event.preventDefault();
-            lastJAt = 0;
-            jRun = 0;
             exitInsert(store);
           }
           return;
         }
-        if (event.key === 'j') {
-          lastJAt = performance.now();
-          jRun += 1;
-          return;
-        }
-        if (event.key === 'k') {
-          if (performance.now() - lastJAt <= JK_TIMEOUT_MS) {
-            event.preventDefault();
-            lastJAt = 0;
-            removeTrailingJs(input, Math.max(1, jRun));
-            jRun = 0;
-            exitInsert(store);
-          } else {
-            jRun = 0;
-          }
-          return;
-        }
-        lastJAt = 0;
-        jRun = 0;
+        // Insert mode is left with Escape only. The `jk` sequence used to exit
+        // too, which fired on ordinary typing of "j" then "k"; those keys now
+        // pass straight through to the composer.
       }
 
       function conversationSessionId() {
@@ -1408,10 +1677,8 @@ window.__ModuleLoader__.load({
         if (!strayFocused && editableAncestor(event.target) !== null) return;
         if (hasOpenModal()) return;
         if (conversationScroller() === null) return;
-        if (event.key !== 'd') pendingDeleteAt = 0;
         if (event.key !== 'g') pendingGAt = 0;
         if (event.key !== 'k') pendingKAt = 0;
-        if (event.key !== 'c' && event.key !== 'x') pendingArchiveAt = 0;
         if (event.key !== 'j' && event.key !== 'k') {
           scrollKey = null;
           driver.stop();
@@ -1428,6 +1695,10 @@ window.__ModuleLoader__.load({
             handled = moveWithinPanel(1);
             break;
           case 'k': {
+            // kk at the top of the conversation asks the host for one older
+            // page. The host auto-loads on scroll, but a k that cannot move
+            // produces no scroll event, so the dead zone needs an explicit
+            // click; the same button also retries after a load error.
             const scroller = store.get().panel === 'conversation' ? conversationScroller() : null;
             if (scroller !== null && scroller.scrollTop <= 4) {
               const now = performance.now();
@@ -1437,15 +1708,15 @@ window.__ModuleLoader__.load({
                 if (button !== null) {
                   button.click();
                   // The host starts preserving the semantic position for the
-                  // page it is inserting above; release that hold on the next
-                  // scroll key, otherwise j/k appear stuck at the loaded offset.
+                  // page it inserts above; release that hold on the next scroll
+                  // key, otherwise j/k appear stuck at the loaded offset.
                   pagingReleaseNeeded = true;
                   handled = true;
                 }
                 break;
               }
-              // First k at the top: consume it so a second k within the window
-              // can request one older page instead of scrolling nowhere.
+              // First k at the top is consumed so a second one within the
+              // window can request the page.
               pendingKAt = now;
               handled = true;
               break;
@@ -1461,40 +1732,49 @@ window.__ModuleLoader__.load({
             handled = focusRight();
             break;
           case 'i':
-            jRun = 0;
             handled = enterInsert(store);
             break;
           case 'd':
-            handled = handleDelete();
+            handled = halfPage(1);
+            break;
+          case 'u':
+            handled = halfPage(-1);
+            break;
+          case 'D':
+            handled = clearComposerDraft(store, draftHolder);
             break;
           case 'f':
             handled = startHints();
             break;
+          case '/':
+            handled = openFind();
+            break;
           case 'n':
+            handled = findStep(1);
+            break;
+          case 'N':
+            handled = findStep(-1);
+            break;
+          case 't':
             handled = newSessionInCursorWorkspace();
             break;
-          case 'c': {
-            if (store.get().panel === 'workspace') {
-              const row = findWorkspaceRow(store.get().cursor);
-              if (row !== null && (row.dataset.rowKey ?? '').startsWith('session:')) {
-                pendingArchiveAt = performance.now();
-                handled = true;
-              }
-            }
+          case 'J':
+            handled = switchSession(1);
             break;
-          }
-          case 'x': {
-            if (pendingArchiveAt !== 0 && performance.now() - pendingArchiveAt <= CX_TIMEOUT_MS) {
-              pendingArchiveAt = 0;
-              handled = archiveWorkspaceCursor();
-            }
+          case 'K':
+            handled = switchSession(-1);
             break;
-          }
           case 'g':
             handled = handleG();
             break;
           case 'G':
             handled = jumpToBoundary(1);
+            break;
+          case '[':
+            handled = jumpMessage(-1);
+            break;
+          case ']':
+            handled = jumpMessage(1);
             break;
           case 'Enter':
           case ' ':
@@ -1519,11 +1799,7 @@ window.__ModuleLoader__.load({
           // Programmatic autofocus (session open, new session, host focus) must
           // never change the mode. It may only take the caret when Insert was
           // already the mode before entering the conversation.
-          if (store.get().mode !== 'insert') {
-            input.blur();
-            return;
-          }
-          jRun = 0;
+          if (store.get().mode !== 'insert') input.blur();
           return;
         }
         if (store.get().mode === 'insert') store.set({ mode: 'normal' });
@@ -1565,8 +1841,6 @@ window.__ModuleLoader__.load({
         const target = event.target;
         if (!(target instanceof Element)) return;
         if (hintSession !== null) endHints();
-        pendingArchiveAt = 0;
-        pendingDeleteAt = 0;
         pendingGAt = 0;
         pendingKAt = 0;
         const input = composerInput();
@@ -1602,7 +1876,6 @@ window.__ModuleLoader__.load({
         expansionTimer = 0;
         clearMetaSafety();
         scrollKey = null;
-        pendingArchiveAt = 0;
         if (newSessionTimer !== 0) {
           window.clearInterval(newSessionTimer);
           newSessionTimer = 0;
@@ -2021,81 +2294,9 @@ window.__ModuleLoader__.load({
         };
       }, 'vim-nav: browser vim layer');
 
-      const handleGlobalShortcut = (event) => {
-        if (event.isComposing || event.keyCode === 229) return false;
-        if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false;
-        const target = event.target;
-        if (target instanceof Element && target.closest('[data-terminal]') !== null) return false;
-        const key = event.key.toLowerCase();
-        if (key === 'f') {
-          if (hasOpenModal()) return false;
-          const row = ctx.shortcuts.catalog.getSnapshot().find((entry) => entry.id === 'session.search');
-          const hostHandles = row !== undefined &&
-            row.binding !== null &&
-            row.binding.code === 'KeyF' &&
-            row.binding.modifiers.length === 1 &&
-            row.issue === null &&
-            row.conflicts.length === 0;
-          if (hostHandles) return false;
-          const button = sessionSearchButton();
-          if (button === null) return false;
-          event.preventDefault();
-          button.click();
-          return true;
-        }
-        if (event.defaultPrevented) return false;
-        if (key === 'j' || key === 'k') {
-          if (hasOpenModal()) return false;
-          if (!controller.jumpMessage(key === 'j' ? 1 : -1)) return false;
-          event.preventDefault();
-          return true;
-        }
-        return false;
-      };
-
-      // Move the host's session search from Ctrl+K to Ctrl+F once. This frees
-      // Ctrl+K for "next conversation" and is visible/reversible in Settings.
-      let bindingSessionSearch = false;
-      const bindSessionSearch = async () => {
-        if (bindingSessionSearch) return;
-        bindingSessionSearch = true;
-        try {
-          for (let attempt = 0; attempt < 3; attempt += 1) {
-            const config = ctx.shortcuts.config.getSnapshot();
-            if (config.status !== 'ready') return;
-            const row = ctx.shortcuts.catalog.getSnapshot().find((entry) => entry.id === 'session.search');
-            if (row === undefined) return;
-            if (row.modified || row.binding === null) return;
-            if (row.binding.code === 'KeyF' && row.binding.modifiers.length === 1) return;
-            const result = await ctx.shortcuts.edit({
-              type: 'set',
-              id: 'session.search',
-              binding: { code: 'KeyF', modifiers: ['primary'] },
-            }, config.revision);
-            if (result.status === 'saved') return;
-            if (result.status !== 'stale') return;
-          }
-        } finally {
-          bindingSessionSearch = false;
-        }
-      };
-      ctx.effect(() => {
-        const schedule = () => {
-          void bindSessionSearch();
-        };
-        const offConfig = ctx.shortcuts.config.subscribe(schedule);
-        const offCatalog = ctx.shortcuts.catalog.subscribe(schedule);
-        schedule();
-        return () => {
-          offConfig();
-          offCatalog();
-        };
-      }, 'vim-nav: move session search to ctrl+f');
-
       ctx.effect(() => {
         const onKeyDown = (event) => {
           controller.noteKey(event);
-          if (handleGlobalShortcut(event)) return;
           controller.handleKeyDown(event);
         };
         const onHintKeyDown = (event) => {

@@ -1,14 +1,20 @@
 {
   "name": "@local/dsh-vim-nav",
-  "version": "1.5.1",
-  "description": "Vim-style keyboard navigation for the Harness Web UI",
+  "version": "2.0.0",
+  "description": "Vim- and Vimium-style keyboard navigation for the Harness Web UI, with in-transcript find",
   "license": "MIT",
-  "author": "Endermy",
+  "author": "dsh-vim-nav contributors",
+  "contributors": [
+    {
+      "name": "Endermy",
+      "url": "https://github.com/Endermy"
+    }
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Endermy/dsh-vim-nav.git"
+    "url": "git+https://github.com/AlexanderZhangZH/dsh-vim-nav.git"
   },
-  "homepage": "https://github.com/Endermy/dsh-vim-nav#readme",
+  "homepage": "https://github.com/AlexanderZhangZH/dsh-vim-nav/tree/personal#readme",
   "bugs": {
     "url": "https://github.com/Endermy/dsh-vim-nav/issues"
   },
@@ -18,6 +24,7 @@
     "cordis",
     "cordis-plugin",
     "vim",
+    "vimium",
     "keyboard-navigation"
   ],
   "type": "module",
@@ -34,7 +41,8 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE.md"
   ],
   "scripts": {
     "check": "node --check index.js && node --check client.js"

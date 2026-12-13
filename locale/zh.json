@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Vim 导航",
-    "description": "以 Vim 风格浏览 Harness：j/k 线性滚动，kk 加载历史，f 选择链接，Ctrl+J/K 跳转消息，h/l 三栏焦点，浏览器页内 Vim 层，工作区 cx 归档、n 在光标工作区新建会话，鼠标选中同步光标；Ctrl+W 仅在内置浏览器页关闭该页。"
+    "description": "DSH Web 界面的 Vim / Vimium 风格键盘导航：j/k 按住线性滚动，d/u 翻半页，[ ] 跳消息，f 链接提示，/ 搜索对话并用 n/N 跳命中，h/l 三栏焦点，t 新建会话，J/K 切换会话，内置浏览器页另有 Vim 层。"
   }
 }
